@@ -1339,6 +1339,8 @@ Context2d::DrawImage(const Napi::CallbackInfo& info) {
   bool needsExtraSurface = sameCanvas || needCut || needScale;
   cairo_surface_t *surfTemp = NULL;
   cairo_t *ctxTemp = NULL;
+  cairo_surface_t *surfCut = NULL;
+  cairo_t *ctxCut = NULL;
 
   if (needsExtraSurface) {
     // we want to create the extra surface as small as possible.
@@ -1371,21 +1373,62 @@ Context2d::DrawImage(const Napi::CallbackInfo& info) {
     if (real_h > source_h) {
       real_h = source_h;
     }
-    // TODO: find a way to limit the surfTemp to real_w and real_h if fx and fy are bigger than 1.
-    // there are no more pixel than the one available in the source, no need to create a bigger surface.
-    surfTemp = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, round(real_w * fx), round(real_h * fy));
-    ctxTemp = cairo_create(surfTemp);
-    cairo_scale(ctxTemp, fx, fy);
     if (sx > 0) {
       translate_x = sx;
     }
     if (sy > 0) {
       translate_y = sy;
     }
-    cairo_set_source_surface(ctxTemp, surface, -translate_x, -translate_y);
-    cairo_pattern_set_filter(cairo_get_source(ctxTemp), state->imageSmoothingEnabled ? state->patternQuality : CAIRO_FILTER_NEAREST);
-    cairo_pattern_set_extend(cairo_get_source(ctxTemp), CAIRO_EXTEND_REFLECT);
-    cairo_paint_with_alpha(ctxTemp, 1);
+    // TODO: find a way to limit the surfTemp to real_w and real_h if fx and fy are bigger than 1.
+    // there are no more pixel than the one available in the source, no need to create a bigger surface.
+    int temp_w = round(real_w * fx);
+    int temp_h = round(real_h * fy);
+    cairo_filter_t filter = state->imageSmoothingEnabled ? state->patternQuality : CAIRO_FILTER_NEAREST;
+
+    // When smoothing is on, cutting the source rectangle and scaling it in a single
+    // cairo operation lets the resampler read samples that lie just outside the source
+    // rectangle. With CAIRO_EXTEND_REFLECT those samples are taken from the neighbouring
+    // pixels of the original image, so the first/last resampled pixels get blended with
+    // cells that are outside the requested window (e.g. a red-green window ending in a
+    // blue-tinted pixel).
+    //
+    // To keep the window self-contained, do the work in two passes while smoothing:
+    //   1. cut the requested rectangle into an independent surface with NEAREST, so only
+    //      pixels inside the window are ever read;
+    //   2. smoothly scale that surface up/down to the final size. Since its edges are the
+    //      window's own edge pixels, any edge reflection can only fold those back in.
+    // With smoothing disabled the original single-pass behaviour is kept (hard edges with
+    // no intermediate blending).
+    if (state->imageSmoothingEnabled && needScale) {
+      surfCut = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, round(real_w), round(real_h));
+      ctxCut = cairo_create(surfCut);
+      cairo_set_source_surface(ctxCut, surface, -translate_x, -translate_y);
+      cairo_pattern_set_filter(cairo_get_source(ctxCut), CAIRO_FILTER_NEAREST);
+      // keep REFLECT (same as the single-pass path) so windows that reach outside the
+      // source keep their out-of-range area empty instead of clamping the edge colour
+      cairo_pattern_set_extend(cairo_get_source(ctxCut), CAIRO_EXTEND_REFLECT);
+      cairo_paint_with_alpha(ctxCut, 1);
+
+      surfTemp = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, temp_w, temp_h);
+      ctxTemp = cairo_create(surfTemp);
+      cairo_scale(ctxTemp, temp_w / round(real_w), temp_h / round(real_h));
+      cairo_set_source_surface(ctxTemp, surfCut, 0, 0);
+      cairo_pattern_set_filter(cairo_get_source(ctxTemp), filter);
+      cairo_pattern_set_extend(cairo_get_source(ctxTemp), CAIRO_EXTEND_REFLECT);
+      cairo_paint_with_alpha(ctxTemp, 1);
+      cairo_destroy(ctxCut);
+      ctxCut = NULL;
+      cairo_surface_destroy(surfCut);
+      surfCut = NULL;
+    } else {
+      surfTemp = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, temp_w, temp_h);
+      ctxTemp = cairo_create(surfTemp);
+      cairo_scale(ctxTemp, fx, fy);
+      cairo_set_source_surface(ctxTemp, surface, -translate_x, -translate_y);
+      cairo_pattern_set_filter(cairo_get_source(ctxTemp), filter);
+      cairo_pattern_set_extend(cairo_get_source(ctxTemp), CAIRO_EXTEND_REFLECT);
+      cairo_paint_with_alpha(ctxTemp, 1);
+    }
     surface = surfTemp;
   }
   // apply shadow if there is one
@@ -1441,6 +1484,10 @@ Context2d::DrawImage(const Napi::CallbackInfo& info) {
   if (needsExtraSurface) {
     cairo_destroy(ctxTemp);
     cairo_surface_destroy(surfTemp);
+    // the cut surface is normally destroyed right after the scaling pass; these are
+    // only non-null if that pass never ran, so release them to avoid leaking
+    if (ctxCut) cairo_destroy(ctxCut);
+    if (surfCut) cairo_surface_destroy(surfCut);
   }
 }
 
